@@ -8,7 +8,7 @@ from typing import Any, Dict, Optional
 import httpx
 
 DEFAULT_BASE_URL = "https://zizhenghua.com/api"
-USER_AGENT = "quant-data-mcp/1.2.0"
+USER_AGENT = "quant-data-mcp/1.3.0"
 
 
 class QuantDataClient:

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "zizhenghua-mcp"
-version = "1.2.0"
+version = "1.3.0"
 description = "MCP Server for Quant Data API - A-share market data, backtest, and AI strategy generation"
 readme = "README.md"
 requires-python = ">=3.10"

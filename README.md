@@ -8,6 +8,16 @@ MCP Server for [Quant Data API](https://zizhenghua.com).
 
 让 Claude Desktop、Cursor、DeepSeek Harness 等 MCP 客户端直接调用 A 股数据、查询财务与估值、跑回测、比较策略矩阵和生成策略代码。
 
+## 1.3.0 更新
+
+- 每个工具的返回增加 `meta.provenance`：包含后端接口、数据源接口和各字段来源；
+- `fieldSources` 把每个顶层返回字段映射到后端接口和数据源；
+- 财务工具增加 `fieldDefinitions`，明确 `revenue`、`netProfit` 等字段的真实口径；
+- `revenue` 标记为 AkShare 的「主营业务利润(元)」，不是营业收入；
+- `netProfit` 标记为「扣除非经常性损益后的净利润(元)」，不是报表净利润总额；
+- K 线工具也增加 `meta` 和来源信息；
+- 所有工具描述同步提示 `meta.provenance`。
+
 ## 1.2.0 更新
 
 - 为现有数据工具增加 `meta` 元信息：`dataAsOf`、`source`、`stale`、`methodology`、`notes`；
@@ -151,6 +161,67 @@ QUANT_API_KEY=your_api_key_here
 | `lagMinutes` | 数据延迟分钟数（部分工具） |
 | `updatedAt` | 入库刷新时间（财务工具） |
 
+### 后端接口与数据源追溯
+
+每个工具返回都会增加 `meta.provenance`：
+
+```json
+{
+  "meta": {
+    "provenance": {
+      "backends": [
+        {
+          "method": "GET",
+          "path": "/api/stock/realtime/600519",
+          "url": "https://zizhenghua.com/api/stock/realtime/600519"
+        }
+      ],
+      "dataSources": [
+        {
+          "platform": "Tencent",
+          "interface": "pqquotation.market_snapshot('tencent')",
+          "table": "realtime"
+        }
+      ],
+      "fieldSources": {
+        "latestPrice": {
+          "backend": "GET /api/stock/realtime/600519",
+          "dataSource": "Tencent / pqquotation.market_snapshot('tencent') / realtime"
+        }
+      }
+    }
+  }
+}
+```
+
+`provenance` 字段含义：
+
+| 字段 | 说明 |
+|---|---|
+| `backends` | 本次返回实际调用的后端 REST 接口 |
+| `dataSources` | 后端接口使用的数据源接口、平台或数据库表 |
+| `fieldSources` | 每个顶层返回字段对应的后端接口和数据源 |
+| `fieldDefinitions` | 财务字段的真实语义、源字段、单位与风险提示 |
+
+组合工具会有多个后端接口：
+
+```text
+analyze_stock
+  → /api/stock/realtime/{code}
+  → /api/stock/detail/{code}
+  → /api/fin/latest/{code}
+  → /api/factor/ranking
+  → MCP 计算 MA5/MA20
+
+get_market_sentiment
+  → /api/market/stats
+  → /api/market/histogram
+  → /api/market/concentration
+  → /api/market/volume-spike
+  → /api/market/amplitude-extreme
+  → /api/market/freshness
+```
+
 ## 可用工具
 
 | 工具 | 说明 | 类型 |
@@ -217,7 +288,7 @@ compact=true
 ## 数据使用限制
 
 - `get_sector_performance` 的行业数据可能因采集权限或任务失败而停在旧日期，使用前请检查 `meta.stale`；
-- `get_fin_latest` / `get_fin_history` 的 `revenue` 字段已发现与部分公司公开合并报表不一致，使用前请以正式财报核对；
+- `get_fin_latest` / `get_fin_history` 的 `revenue` 实际是 AkShare 的「主营业务利润(元)」÷10000（万元），不是营业收入；`netProfit` 实际是扣非净利润；具体字段定义见 `meta.provenance.fieldDefinitions`；
 - `get_stock_kline` 返回平台历史行情，策略回测内部使用复权逻辑；
 - 回测结果依赖数据质量、复权、费用、成交规则和样本期，不能作为未来收益保证；
 - 本项目的回测引擎仍需独立审计 T+1、跳空成交、涨跌停、停牌、费用和样本外验证；

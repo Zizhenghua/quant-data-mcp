@@ -24,6 +24,71 @@ app = Server("quant-data-mcp")
 _client: QuantDataClient = None
 _tools_cache: List[Dict[str, Any]] = []
 
+API_HOST = "https://zizhenghua.com"
+
+# 财务字段的真实口径来自 pipeline/fetch_financial_akshare.py 的 FIELD_MAP。
+# 这里集中暴露给调用方，避免把 revenue 当成营业收入、把 netProfit 当成报表净利润。
+FIN_FIELD_DEFINITIONS = {
+    "revenue": {
+        "label": "主营业务利润",
+        "sourceField": "主营业务利润(元)",
+        "unit": "万元",
+        "warning": "字段名 revenue 容易误解为营业收入，实际是 AkShare「主营业务利润(元)」÷10000；不是营业收入。",
+    },
+    "netProfit": {
+        "label": "扣非净利润",
+        "sourceField": "扣除非经常性损益后的净利润(元)",
+        "unit": "万元",
+        "warning": "不是报表净利润总额；不能直接当作归母净利润使用。",
+    },
+    "revenueGrowth": {
+        "label": "主营业务收入增长率",
+        "sourceField": "主营业务收入增长率(%)",
+        "unit": "%",
+        "warning": "这是收入增长率，与 revenue（主营业务利润）不是同一口径。",
+    },
+    "netProfitGrowth": {
+        "label": "净利润增长率",
+        "sourceField": "净利润增长率(%)",
+        "unit": "%",
+    },
+    "netProfitMargin": {
+        "label": "销售净利率",
+        "sourceField": "销售净利率(%)",
+        "unit": "%",
+    },
+    "grossProfitMargin": {
+        "label": "销售毛利率",
+        "sourceField": "销售毛利率(%)",
+        "unit": "%",
+    },
+    "roe": {
+        "label": "净资产收益率",
+        "sourceField": "净资产收益率(%)",
+        "unit": "%",
+    },
+    "debtToAssets": {
+        "label": "资产负债率",
+        "sourceField": "资产负债率(%)",
+        "unit": "%",
+    },
+    "eps": {
+        "label": "摊薄每股收益",
+        "sourceField": "摊薄每股收益(元)",
+        "unit": "元",
+    },
+    "bps": {
+        "label": "每股净资产（调整后）",
+        "sourceField": "每股净资产_调整后(元)",
+        "unit": "元",
+    },
+    "operatingCashPerShare": {
+        "label": "每股经营性现金流",
+        "sourceField": "每股经营性现金流(元)",
+        "unit": "元",
+    },
+}
+
 
 def get_client() -> QuantDataClient:
     global _client
@@ -146,7 +211,12 @@ def _financial_meta(data):
         "fin_indicator",
         None,
         "财务指标为报告期口径；endDate 是报告期，updateTime 是入库刷新时间。",
-        ["revenue 字段已发现与部分公司公开合并报表不一致，请以正式财报核对；净利润通常较接近。"],
+        [
+            "revenue 实际是 AkShare 的「主营业务利润(元)」÷10000（万元），不是营业收入；后端字段名和 API 文档把它写成营业收入是错误的。",
+            "netProfit 实际是「扣除非经常性损益后的净利润(元)」÷10000（万元），不是报表净利润总额。",
+            "revenueGrowth 来自「主营业务收入增长率(%)」，与 revenue（主营业务利润）不是同一口径。",
+            "字段语义详见 meta.provenance.fieldDefinitions；使用前请以正式财报核对。",
+        ],
         updatedAt=updated,
     )
 
@@ -172,6 +242,372 @@ def _compact_multi_result(data):
     if isinstance(result.get("results"), list):
         result["results"] = [_compact_single_result(row) for row in result["results"]]
     return result
+
+
+def _api_ref(method, path):
+    full_path = path if path.startswith("/api") else "/api" + path
+    return {
+        "method": method,
+        "path": full_path,
+        "url": API_HOST + full_path,
+    }
+
+
+def _source_ref(platform, interface, table=None):
+    ref = {"platform": platform, "interface": interface}
+    if table:
+        ref["table"] = table
+    return ref
+
+
+def _backend_label(api):
+    return f"{api['method']} {api['path']}"
+
+
+def _source_label(source):
+    value = f"{source['platform']} / {source['interface']}"
+    if source.get("table"):
+        value += f" / {source['table']}"
+    return value
+
+
+def _field_names(data):
+    if isinstance(data, dict):
+        return [key for key in data if key != "meta"]
+    if isinstance(data, list):
+        keys = []
+        for row in data[:20]:
+            if not isinstance(row, dict):
+                continue
+            for key in row:
+                if key != "meta" and key not in keys:
+                    keys.append(key)
+        return keys
+    return []
+
+
+def _default_field_sources(data, api, source):
+    value = {
+        "backend": _backend_label(api),
+        "dataSource": _source_label(source),
+    }
+    return {field: dict(value) for field in _field_names(data)}
+
+
+def _provenance(backends, data_sources, field_sources, field_definitions=None):
+    result = {
+        "backends": backends,
+        "dataSources": data_sources,
+        "fieldSources": field_sources,
+    }
+    if field_definitions:
+        result["fieldDefinitions"] = field_definitions
+    return result
+
+
+def _provenance_for(name, arguments, data):
+    """Return backend/data-source lineage for the current tool response.
+
+    fieldSources maps each top-level response field to its backend endpoint
+    and upstream data source. Composite tools have one entry per component.
+    """
+
+    def single(method, path, platform, interface, table=None,
+               definitions=None, extra_sources=None, extra_backends=None):
+        api = _api_ref(method, path)
+        source = _source_ref(platform, interface, table)
+        backends = [api]
+        if extra_backends:
+            backends.extend(extra_backends)
+        sources = [source]
+        if extra_sources:
+            sources.extend(extra_sources)
+        return _provenance(
+            backends,
+            sources,
+            _default_field_sources(data, api, source),
+            definitions,
+        )
+
+    def entry(api, source):
+        return {
+            "backend": _backend_label(api),
+            "dataSource": _source_label(source),
+        }
+
+    if name == "get_stock_realtime":
+        return single(
+            "GET", f"/api/stock/realtime/{arguments.get('code', '')}",
+            "Tencent", "pqquotation.market_snapshot('tencent')", "realtime",
+        )
+
+    if name == "get_stock_kline":
+        return single(
+            "GET", f"/api/stock/detail/{arguments.get('code', '')}",
+            "Tencent", "ak.stock_zh_a_hist_tx", "history",
+        )
+
+    if name == "get_market_stats":
+        api = _api_ref("GET", "/api/market/stats")
+        backend_source = _source_ref(
+            "zizhenghua backend", "MarketController SQL aggregation", "realtime"
+        )
+        upstream = _source_ref(
+            "Tencent", "pqquotation.market_snapshot('tencent')", "realtime"
+        )
+        return _provenance(
+            [api],
+            [backend_source, upstream],
+            _default_field_sources(data, api, backend_source),
+        )
+
+    if name == "get_sector_performance":
+        return single(
+            "GET", "/api/sector/performance",
+            "Tushare", "pro.rt_sw_k", "sw_index_daily",
+        )
+
+    if name == "filter_stocks":
+        api = _api_ref("POST", "/api/stock/filter")
+        backend_source = _source_ref(
+            "zizhenghua backend", "StockFilterService", "realtime+fin_indicator"
+        )
+        sources = [
+            backend_source,
+            _source_ref("Tencent", "pqquotation.market_snapshot('tencent')", "realtime"),
+            _source_ref("AkShare", "ak.stock_financial_analysis_indicator", "fin_indicator"),
+        ]
+        return _provenance(
+            [api],
+            sources,
+            _default_field_sources(data, api, backend_source),
+        )
+
+    if name == "get_fin_latest":
+        result = single(
+            "GET", f"/api/fin/latest/{arguments.get('code', '')}",
+            "AkShare", "ak.stock_financial_analysis_indicator", "fin_indicator",
+            FIN_FIELD_DEFINITIONS,
+        )
+        result["dataSources"].append(
+            _source_ref("zizhenghua backend", "stock_basic lookup", "stock_basic")
+        )
+        result["fieldSources"]["name"] = {
+            "backend": _backend_label(
+                _api_ref("GET", f"/api/fin/latest/{arguments.get('code', '')}")
+            ),
+            "dataSource": "zizhenghua backend / stock_basic lookup / stock_basic",
+        }
+        return result
+
+    if name in ("run_backtest", "run_multi_backtest"):
+        api = _api_ref("POST", "/api/multi-backtest/run")
+        backend_source = _source_ref(
+            "zizhenghua backend", "MultiBacktestEngine",
+            "history+adj_factor+stk_limit",
+        )
+        sources = [
+            backend_source,
+            _source_ref("Tencent", "ak.stock_zh_a_hist_tx", "history"),
+            _source_ref("Tushare", "pro.adj_factor", "adj_factor"),
+            _source_ref("Tushare", "pro.stk_limit", "stk_limit"),
+        ]
+        return _provenance(
+            [api], sources, _default_field_sources(data, api, backend_source)
+        )
+
+    if name == "auto_tune":
+        api = _api_ref("POST", "/api/auto-tune/run")
+        backend_source = _source_ref(
+            "zizhenghua backend", "AutoTuneService",
+            "history+adj_factor+stk_limit",
+        )
+        sources = [
+            backend_source,
+            _source_ref("Tencent", "ak.stock_zh_a_hist_tx", "history"),
+            _source_ref("Tushare", "pro.adj_factor", "adj_factor"),
+            _source_ref("Tushare", "pro.stk_limit", "stk_limit"),
+        ]
+        return _provenance(
+            [api], sources, _default_field_sources(data, api, backend_source)
+        )
+
+    if name == "get_factor_ranking":
+        api = _api_ref("GET", "/api/factor/ranking")
+        backend_source = _source_ref(
+            "zizhenghua backend", "MultiFactorService", "realtime+fin_indicator"
+        )
+        sources = [
+            backend_source,
+            _source_ref("Tencent", "pqquotation.market_snapshot('tencent')", "realtime"),
+            _source_ref("AkShare", "ak.stock_financial_analysis_indicator", "fin_indicator"),
+        ]
+        return _provenance(
+            [api], sources, _default_field_sources(data, api, backend_source)
+        )
+
+    if name == "get_fin_history":
+        return single(
+            "GET", f"/api/fin/history/{arguments.get('code', '')}",
+            "AkShare", "ak.stock_financial_analysis_indicator", "fin_indicator",
+            FIN_FIELD_DEFINITIONS,
+        )
+
+    if name == "generate_strategy_code":
+        return single(
+            "POST", "/api/ai/generate-code",
+            "DeepSeek", "OpenAI-compatible chat/completions",
+        )
+
+    if name == "analyze_stock":
+        code = arguments.get("code", "")
+        realtime = _api_ref("GET", f"/api/stock/realtime/{code}")
+        detail = _api_ref("GET", f"/api/stock/detail/{code}")
+        financial = _api_ref("GET", f"/api/fin/latest/{code}")
+        factor = _api_ref("GET", "/api/factor/ranking")
+        rt_source = _source_ref(
+            "Tencent", "pqquotation.market_snapshot('tencent')", "realtime"
+        )
+        history_source = _source_ref(
+            "Tencent", "ak.stock_zh_a_hist_tx", "history"
+        )
+        fin_source = _source_ref(
+            "AkShare", "ak.stock_financial_analysis_indicator", "fin_indicator"
+        )
+        factor_source = _source_ref(
+            "zizhenghua backend", "MultiFactorService", "realtime+fin_indicator"
+        )
+        fields = {
+            "code": entry(realtime, rt_source),
+            "realtime": entry(realtime, rt_source),
+            "kline_summary": entry(detail, history_source),
+            "financial": entry(financial, fin_source),
+            "factor_rank": entry(factor, factor_source),
+            "technical_signal": {
+                "backend": f"MCP computed from {_backend_label(detail)}",
+                "dataSource": _source_label(history_source),
+            },
+        }
+        for field in FIN_FIELD_DEFINITIONS:
+            fields[f"financial.{field}"] = entry(financial, fin_source)
+        return _provenance(
+            [realtime, detail, financial, factor],
+            [rt_source, history_source, fin_source, factor_source],
+            fields,
+            FIN_FIELD_DEFINITIONS,
+        )
+
+    if name == "get_data_freshness":
+        market = _api_ref("GET", "/api/market/freshness")
+        sector = _api_ref("GET", "/api/sector/freshness")
+        market_source = _source_ref(
+            "zizhenghua backend", "MarketController freshness query", "realtime"
+        )
+        sector_source = _source_ref(
+            "zizhenghua backend", "SectorController freshness query", "sw_index_daily"
+        )
+        fields = {
+            "market": entry(market, market_source),
+            "sector": entry(sector, sector_source),
+            "checkedAt": {
+                "backend": "MCP generated",
+                "dataSource": "system clock",
+            },
+        }
+        return _provenance([market, sector], [market_source, sector_source], fields)
+
+    if name == "get_market_sentiment":
+        stats = _api_ref("GET", "/api/market/stats")
+        histogram = _api_ref("GET", "/api/market/histogram")
+        concentration = _api_ref("GET", "/api/market/concentration")
+        spikes = _api_ref("GET", "/api/market/volume-spike")
+        amplitude = _api_ref("GET", "/api/market/amplitude-extreme")
+        freshness = _api_ref("GET", "/api/market/freshness")
+        source = _source_ref(
+            "zizhenghua backend", "MarketController SQL aggregation", "realtime"
+        )
+        upstream = _source_ref(
+            "Tencent", "pqquotation.market_snapshot('tencent')", "realtime"
+        )
+        fields = {
+            "breadth": entry(stats, source),
+            "ratios": {
+                "backend": f"MCP computed from {_backend_label(stats)}",
+                "dataSource": _source_label(source),
+            },
+            "histogram": entry(histogram, source),
+            "concentration": entry(concentration, source),
+            "volumeSpike": entry(spikes, source),
+            "amplitudeExtreme": entry(amplitude, source),
+        }
+        return _provenance(
+            [stats, histogram, concentration, spikes, amplitude, freshness],
+            [source, upstream],
+            fields,
+        )
+
+    if name == "get_stock_valuation":
+        return single(
+            "GET", f"/api/stock/basic/{arguments.get('code', '')}",
+            "Tushare", "pro.daily_basic", "daily_basic",
+        )
+
+    if name == "get_stock_rankings":
+        paths = {
+            "gainers": "/api/stock/ranking",
+            "losers": "/api/stock/losers",
+            "turnover": "/api/stock/turnover-ranking",
+        }
+        ranking_type = arguments.get("type", "gainers")
+        return single(
+            "GET", paths.get(ranking_type, paths["gainers"]),
+            "zizhenghua backend", "StockController ranking query", "realtime",
+            extra_sources=[
+                _source_ref("Tencent", "pqquotation.market_snapshot('tencent')", "realtime")
+            ],
+        )
+
+    if name == "get_sector_amount_ranking":
+        return single(
+            "GET", "/api/sector/amount-ranking",
+            "Tushare", "pro.rt_sw_k", "sw_index_daily",
+        )
+
+    if name == "get_top_roe":
+        return single(
+            "GET", "/api/fin/top/roe",
+            "AkShare", "ak.stock_financial_analysis_indicator", "fin_indicator",
+            FIN_FIELD_DEFINITIONS,
+        )
+
+    if name == "backtest_matrix":
+        api = _api_ref("POST", "/api/multi-backtest/run")
+        backend_source = _source_ref(
+            "zizhenghua backend", "MultiBacktestEngine",
+            "history+adj_factor+stk_limit",
+        )
+        sources = [
+            backend_source,
+            _source_ref("Tencent", "ak.stock_zh_a_hist_tx", "history"),
+            _source_ref("Tushare", "pro.adj_factor", "adj_factor"),
+            _source_ref("Tushare", "pro.stk_limit", "stk_limit"),
+        ]
+        fields = _default_field_sources(data, api, backend_source)
+        for field in ("startDate", "endDate", "strategies"):
+            fields[field] = {
+                "backend": "request arguments",
+                "dataSource": "caller input",
+            }
+        for field in ("strategyAverages", "errors"):
+            fields[field] = {
+                "backend": f"MCP computed from {_backend_label(api)}",
+                "dataSource": _source_label(backend_source),
+            }
+        return _provenance(
+            [api], sources, fields
+        )
+
+    return None
 
 
 NEW_TOOLS = [
@@ -250,6 +686,8 @@ def _enrich_backend_tool(tool):
     desc = fn.get("description", "")
     if "meta" not in desc:
         desc += " 返回数据或行中可能带 meta 字段（dataAsOf/source/stale/notes）。"
+    if "meta.provenance" not in desc:
+        desc += " meta.provenance 列出后端接口、数据源接口和各字段来源。"
     params = fn.setdefault("parameters", {})
     props = params.setdefault("properties", {})
 
@@ -280,7 +718,10 @@ def _enrich_backend_tool(tool):
     elif name == "get_sector_performance":
         desc += " meta.stale=true 表示行业数据不是最新交易日。"
     elif name in ("get_fin_latest", "get_fin_history"):
-        desc += " revenue 字段已发现与部分公开合并报表不一致，使用前需核对。"
+        desc += (
+            " revenue 实际是 AkShare「主营业务利润(元)」÷10000（万元），不是营业收入；"
+            "netProfit 实际是扣非净利润。字段口径见 meta.provenance.fieldDefinitions。"
+        )
     elif name == "get_stock_kline":
         desc += " 每行带 date；数据为平台历史行情。"
     fn["description"] = desc
@@ -306,10 +747,13 @@ async def list_tools() -> List[types.Tool]:
     for t in NEW_TOOLS:
         if t["name"] in names:
             continue
+        desc = t["description"]
+        if "meta.provenance" not in desc:
+            desc += " 返回 meta.provenance 列出后端接口、数据源接口和字段来源。"
         result.append(
             types.Tool(
                 name=t["name"],
-                description=t["description"],
+                description=desc,
                 inputSchema=t["inputSchema"],
             )
         )
@@ -341,7 +785,17 @@ async def call_tool(name: str, arguments: Dict[str, Any]) -> List[types.TextCont
             if arguments.get("endDate"):
                 params["endDate"] = arguments["endDate"]
             data = client.call("GET", f"/stock/detail/{code}", params=params)
-            # 每行本身有 date；不为上千行重复附加 meta。
+            as_of = None
+            if isinstance(data, list) and data and isinstance(data[-1], dict):
+                as_of = data[-1].get("date")
+            meta = _meta(
+                as_of, "history", _is_stale(as_of),
+                "平台历史日线；字段来自 history 表，K 线为未复权行情。",
+                [
+                    "每行 date 为交易日。",
+                    "K 线为未复权行情；策略回测内部使用复权逻辑。",
+                ],
+            )
 
         elif name == "get_market_stats":
             data = client.call("GET", "/market/stats")
@@ -473,7 +927,8 @@ async def call_tool(name: str, arguments: Dict[str, Any]) -> List[types.TextCont
                 as_of, "composite", _is_stale(as_of),
                 "组合行情、近 1 年 K 线、最新财务、因子排名和 MA5/MA20 信号。",
                 [
-                    "财务数值为平台指标口径，revenue 字段需与正式财报核对。",
+                    "财务数值为平台指标口径：revenue 实际为主营业务利润，不是营业收入；netProfit 实际为扣非净利润。",
+                    "财务字段语义见 meta.provenance.fieldDefinitions。",
                     "K 线为未复权历史行情；回测另用前复权。",
                 ],
             )
@@ -550,6 +1005,9 @@ async def call_tool(name: str, arguments: Dict[str, Any]) -> List[types.TextCont
                 "error": {"type": "unknown_tool", "message": f"未知工具: {name}"},
             })
 
+        provenance = _provenance_for(name, arguments, data)
+        if provenance:
+            meta["provenance"] = provenance
         data = _attach_meta(data, meta)
         return _json_result(data)
 
