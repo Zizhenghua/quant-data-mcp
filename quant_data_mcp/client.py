@@ -8,7 +8,7 @@ from typing import Any, Dict, Optional
 import httpx
 
 DEFAULT_BASE_URL = "https://zizhenghua.com/api"
-USER_AGENT = "quant-data-mcp/1.0.0"
+USER_AGENT = "quant-data-mcp/1.1.0"
 
 
 class QuantDataClient:
@@ -50,7 +50,15 @@ class QuantDataClient:
         return data.get("tools", [])
 
     def call(self, method: str, path: str, **kwargs) -> Any:
-        """通用请求"""
+        """通用请求，支持单次超时覆盖"""
+        timeout = kwargs.pop("timeout", None)
+        if timeout:
+            original = self._client.timeout
+            self._client.timeout = httpx.Timeout(timeout)
+            try:
+                return self._request(method, path, **kwargs)
+            finally:
+                self._client.timeout = original
         return self._request(method, path, **kwargs)
 
     def close(self):
